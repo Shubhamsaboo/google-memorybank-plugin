@@ -81,14 +81,108 @@ test("calls all memory tools through the mocked Agent Platform client", async ()
   assert.deepEqual(calls[0][1].scope, { shared_scope: "team" });
 });
 
-test("correct fallback returns a replacement memory name when generation supplies one", async () => {
-  const service = new MemoryBankService(config, mockClient({
+const replacement = { name: "memories/replacement", fact: "New fact", scope: config.scope };
+const original = { name: "memories/restored", fact: "Old fact", scope: config.scope };
+
+function fallbackClient(response, overrides = {}) {
+  return mockClient({
     updateMemory: async () => { throw Object.assign(new Error("unsupported"), { code: 12 }); },
-    generateMemories: async () => [operation({ generatedMemories: [{ memory: { name: "memories/replacement" } }] })],
-  }));
-  assert.deepEqual(await service.correct("one", "New fact"), {
-    corrected: true, method: "delete-regenerate", replacementMemoryName: "memories/replacement",
+    generateMemories: async () => [operation(response)],
+    ...overrides,
   });
+}
+
+for (const action of ["CREATED", "UPDATED", 1, 2]) {
+  test(`correct selects the matching ${action} result after a deletion`, async () => {
+    const service = new MemoryBankService(config, fallbackClient({ generatedMemories: [
+      { action: "DELETED", memory: { ...replacement, name: "memories/deleted" } },
+      { action: "UPDATED", memory: { ...replacement, name: "memories/other", fact: "Unchanged" } },
+      { action, memory: replacement },
+    ] }, { createMemory: async () => assert.fail("unexpected recovery") }));
+    assert.deepEqual(await service.correct("one", "New fact"), {
+      corrected: true, method: "delete-regenerate", replacementMemoryName: replacement.name,
+    });
+  });
+}
+
+for (const [reason, result] of [
+  ["empty protobuf response", {}],
+  ["empty results", { generatedMemories: [] }],
+  ["deletion only", { generatedMemories: [{ action: "DELETED", memory: replacement }] }],
+  ["numeric deletion", { generatedMemories: [{ action: 3, memory: replacement }] }],
+]) {
+  test(`correct restores the original fact on ${reason} and reports a tool error`, async () => {
+    const writes = [];
+    const service = new MemoryBankService(config, fallbackClient(result, {
+      createMemory: async (input) => { writes.push(input); return [operation(original)]; },
+    }));
+    const response = await request(createMcpRequestHandler(service), 1, "tools/call", {
+      name: "memorybank_correct", arguments: { memory_id: "one", new_fact: "New fact" },
+    });
+    assert.equal(response.result.isError, true);
+    assert.deepEqual(writes, [{ parent: parentName(config), memory: { fact: "Old fact", scope: config.scope } }]);
+    assert.deepEqual(callText(response), {
+      memory_id: "one", corrected: false, method: "delete-regenerate", recovered: true,
+      error: "No generated memory confirmed the correction.", restoredMemoryName: original.name,
+    });
+  });
+}
+
+for (const [reason, result] of [
+  ["null response", null],
+  ["malformed response", []],
+  ["non-array results", { generatedMemories: {} }],
+  ["null results", { generatedMemories: null }],
+  ["partial response", { generatedMemories: [{ action: 3 }, { action: 1 }] }],
+  ["unknown action", { generatedMemories: [{ action: 0, memory: replacement }] }],
+  ["blank name", { generatedMemories: [{ action: "CREATED", memory: { ...replacement, name: " " } }] }],
+  ["unchanged fact", { generatedMemories: [{ action: "UPDATED", memory: { ...replacement, fact: "Old fact" } }] }],
+  ["wrong scope", { generatedMemories: [{ action: "CREATED", memory: { ...replacement, scope: { other: "team" } } }] }],
+]) {
+  test(`correct avoids writing the old fact on ${reason}`, async () => {
+    let restores = 0;
+    const service = new MemoryBankService(config, fallbackClient(result, {
+      createMemory: async () => { restores++; return [operation(original)]; },
+    }));
+    const response = await request(createMcpRequestHandler(service), 1, "tools/call", {
+      name: "memorybank_correct", arguments: { memory_id: "one", new_fact: "New fact" },
+    });
+    assert.equal(restores, 0);
+    assert.equal(response.result.isError, true);
+    const details = callText(response);
+    assert.equal(details.corrected, false);
+    assert.equal(details.recovered, false);
+    assert.match(details.error, /check.*memories/i);
+  });
+}
+
+test("correct does not reintroduce Paris after a paraphrased move to Lyon", async () => {
+  let restores = 0;
+  const service = new MemoryBankService(config, fallbackClient({
+    generatedMemories: [{ action: "CREATED", memory: { ...replacement, fact: "The user now lives in Lyon." } }],
+  }, {
+    getMemory: async () => [{ fact: "I live in Paris.", scope: config.scope }],
+    createMemory: async () => { restores++; return [operation()]; },
+  }));
+  const result = await service.correct("one", "I live in Lyon.");
+  assert.equal(restores, 0);
+  assert.equal(result.corrected, false);
+  assert.equal(result.recovered, false);
+  assert.match(result.error, /check.*memories/i);
+});
+
+test("correct does not report recovery without a matching restored memory", async () => {
+  for (const restored of [{}, { ...original, fact: "Different" }, { ...original, scope: {} }]) {
+    const service = new MemoryBankService(config, fallbackClient({}, {
+      generateMemories: async () => { throw new Error("generation failed"); },
+      createMemory: async () => [operation(restored)],
+    }));
+    const result = await service.correct("one", "New fact");
+    assert.equal(result.corrected, false);
+    assert.equal(result.recovered, false);
+    assert.equal(result.restoredMemoryName, undefined);
+    assert.match(result.error, /restore failed/);
+  }
 });
 
 test("correct fallback restores the old fact when regeneration fails", async () => {
@@ -98,7 +192,7 @@ test("correct fallback restores the old fact when regeneration fails", async () 
     getMemory: async () => [{ fact: "Old fact", scope: { shared_scope: "team" } }],
     deleteMemory: async () => { calls.push("delete"); return [operation()]; },
     generateMemories: async () => { calls.push("generate"); throw new Error("generation failed"); },
-    createMemory: async (input) => { calls.push(input.memory.fact); return [operation({ name: "memories/restored" })]; },
+    createMemory: async (input) => { calls.push(input.memory.fact); return [operation(original)]; },
   }));
   assert.deepEqual(await service.correct("one", "New fact"), {
     corrected: false, method: "delete-regenerate", recovered: true, error: "generation failed", restoredMemoryName: "memories/restored",
@@ -257,7 +351,7 @@ test("correction uses the verified fact for recovery without a second lookup", a
     getMemory: async () => { assert.equal(++reads, 1); return [{ fact: "Original", scope: config.scope }]; },
     updateMemory: async () => { throw Object.assign(new Error("unsupported"), { code: 12 }); },
     generateMemories: async () => { throw new Error("generation failed"); },
-    createMemory: async (input) => { restored = input.memory; return [operation()]; },
+    createMemory: async (input) => { restored = input.memory; return [operation({ name: "memories/restored", ...input.memory })]; },
   }));
   assert.equal((await service.correct("one", "New")).recovered, true);
   assert.deepEqual(restored, { fact: "Original", scope: config.scope });
@@ -500,7 +594,7 @@ test("OpenClaw tools use the shared ownership, correction recovery and paginatio
     deleteMemory: async () => { mutations++; return [operation()]; },
     updateMemory: async () => { throw Object.assign(new Error("unsupported"), { code: 12 }); },
     generateMemories: async () => { throw new Error("generation failed"); },
-    createMemory: async (input) => { assert.equal(input.memory.fact, "Original"); mutations++; return [operation()]; },
+    createMemory: async (input) => { assert.equal(input.memory.fact, "Original"); mutations++; return [operation({ name: "memories/restored", ...input.memory })]; },
     listMemories: async (input, options) => {
       assert.equal(options.autoPaginate, false);
       pages.push(input.pageToken);
