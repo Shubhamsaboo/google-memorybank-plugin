@@ -328,9 +328,16 @@ permission to read the target memory as well as update/delete it; no Resource
 Manager permission is added just to resolve project aliases.
 
 Correction reuses the verified original fact for recovery. If a fallback is
-needed but that fact is unavailable, it refuses to delete. Restoration after
-regeneration failure is best effort and can create a new memory ID; it is not an
-atomic rollback of all metadata or concurrent changes.
+needed but that fact is unavailable, it refuses to delete. The fallback reports
+success only when a created or updated memory has a name, the requested fact
+text and the configured scope. If generation throws, returns no actions or
+reports only deletions, the service tries to restore the original fact.
+Recovery requires a named memory with the original text and scope. This can
+create a new ID and does not roll back other writes or metadata changes.
+
+A paraphrase may already be stored. If the result is ambiguous or malformed,
+the service returns `corrected: false` and `recovered: false` without writing
+the old fact again. Check the stored memories before retrying.
 
 SDK initialization is awaited before dispatching shared operations so credential
 failures return tool errors. The MCP server does not swallow unrelated unhandled

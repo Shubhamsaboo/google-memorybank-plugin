@@ -109,6 +109,11 @@ function scopesEqual(a: Record<string, string>, b: Record<string, string>): bool
   return aKeys.every((key) => a[key] === b[key]);
 }
 
+function matchesFact(memory: any, fact: string, scope: Record<string, string>): boolean {
+  return typeof memory?.name === "string" && memory.name.trim().length > 0 &&
+    memory.fact === fact && !!memory.scope && scopesEqual(memory.scope, scope);
+}
+
 export function formatMemory(m: any, index?: number): Record<string, unknown> {
   const memory = m.memory || m;
   return {
@@ -199,27 +204,40 @@ export class MemoryBankService {
         },
       });
       const generated = await waitForOperation(generateOperation);
-      const replacementMemoryName = generated?.generatedMemories?.find((item: any) => typeof item?.memory?.name === "string")?.memory.name;
-      return {
-        corrected: true,
-        method: "delete-regenerate",
-        ...(typeof replacementMemoryName === "string" ? { replacementMemoryName } : {}),
-      };
+      const entries = generated?.generatedMemories;
+      // An empty protobuf response can omit the repeated field entirely.
+      const emptyResponse = generated && typeof generated === "object" &&
+        !Array.isArray(generated) && Object.keys(generated).length === 0;
+      if (emptyResponse || (Array.isArray(entries) && entries.every(item => item?.action === "DELETED" || item?.action === 3))) {
+        throw new Error("No generated memory confirmed the correction.");
+      }
+
+      // UPDATED can leave the fact unchanged. A paraphrase may already be stored.
+      const replacement = Array.isArray(entries) && entries.find(item =>
+        ["CREATED", "UPDATED", 1, 2].includes(item?.action) && matchesFact(item.memory, newFact, expectedScope)
+      );
+      if (!replacement) {
+        return {
+          corrected: false, method: "delete-regenerate", recovered: false,
+          error: "Could not confirm the correction. Check the stored memories before retrying.",
+        };
+      }
+      return { corrected: true, method: "delete-regenerate", replacementMemoryName: replacement.memory.name };
     } catch (error: any) {
       const message = error?.message || "Memory regeneration failed.";
-      if (!oldFact) return { corrected: false, method: "delete-regenerate", recovered: false, error: message };
       try {
         const [restoreOperation] = await this.client.createMemory({
           parent: parentName(this.cfg),
           memory: { fact: oldFact, scope: expectedScope },
         });
         const restored = await waitForOperation(restoreOperation);
+        if (!matchesFact(restored, oldFact, expectedScope)) throw new Error("original fact was not confirmed");
         return {
           corrected: false,
           method: "delete-regenerate",
           recovered: true,
           error: message,
-          ...(typeof restored?.name === "string" ? { restoredMemoryName: restored.name } : {}),
+          restoredMemoryName: restored.name,
         };
       } catch (restoreError: any) {
         return {
